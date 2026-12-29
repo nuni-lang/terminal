@@ -58,8 +58,9 @@ from isAll bytes at done =
                 Nothing ->
                     unfinished ()
 
+                -- The console of Linux has a second `[` in F1 to F5.
                 Just 0x5B ->
-                    case final bytes (at + 2) of
+                    case final bytes (if Bytes.get (at + 2) bytes == Just 0x5B then at + 3 else at + 2) of
                         Just end ->
                             go (end + 1 - at) (sequence (Bytes.slice (at + 2) (end + 1) bytes))
 

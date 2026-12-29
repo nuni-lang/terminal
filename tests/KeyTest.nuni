@@ -25,6 +25,7 @@ keys =
                 , ( "\u{0001}\u{0002}\u{0005}\u{0006}\u{000B}\u{000E}\u{0010}\u{0015}\u{0017}", [ Home, Left, End, Right, AllAfter, Down, Up, AllBack, WordBack ] )
                 , ( "\u{001B}\u{007F}\u{001B}x", [ WordBack, Unknown ] )
                 , ( "\u{001B}[15~\u{001B}[1;5C\u{0000}z", [ Unknown, Unknown, Unknown, Letter "z" ] )
+                , ( "\u{001B}[[Az", [ Unknown, Letter "z" ] )
                 , ( "\u{001B}\u{001B}[A", [ Escape, Up ] )
                 ]
                     |> List.filter (\( typed, wanted ) -> of_ typed /= ( wanted, Bytes.empty ))
