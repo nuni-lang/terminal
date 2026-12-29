@@ -1,0 +1,63 @@
+module KeyTest exposing (keys, parts)
+
+import Bytes exposing (Bytes)
+import Expect
+import Terminal.Key as Key exposing (Key(..))
+import Test exposing (Test, describe, test)
+
+
+of_ : String -> ( List Key, Bytes )
+of_ typed =
+    Key.decode { isAll = False } (Bytes.fromString typed)
+
+
+keys : Test
+keys =
+    describe "keys"
+        [ test "are read" <|
+            \_ ->
+                [ ( "añ日😀", [ Letter "a", Letter "ñ", Letter "日", Letter "😀" ] )
+                , ( "\u{000D}\n\u{007F}\u{0008}\u{0004}", [ Enter, Enter, Backspace, Backspace, EndOfInput ] )
+                , ( "\u{001B}[A\u{001B}[B\u{001B}[C\u{001B}[D", [ Up, Down, Right, Left ] )
+                , ( "\u{001B}OA\u{001B}OB\u{001B}OH\u{001B}OF", [ Up, Down, Home, End ] )
+                , ( "\u{001B}[H\u{001B}[F\u{001B}[1~\u{001B}[4~\u{001B}[7~\u{001B}[8~", [ Home, End, Home, End, Home, End ] )
+                , ( "\u{001B}[3~\u{001B}[5~\u{001B}[6~", [ Delete, PageUp, PageDown ] )
+                , ( "\u{0001}\u{0002}\u{0005}\u{0006}\u{000B}\u{000E}\u{0010}\u{0015}\u{0017}", [ Home, Left, End, Right, AllAfter, Down, Up, AllBack, WordBack ] )
+                , ( "\u{001B}\u{007F}\u{001B}x", [ WordBack, Unknown ] )
+                , ( "\u{001B}[15~\u{001B}[1;5C\u{0000}z", [ Unknown, Unknown, Unknown, Letter "z" ] )
+                , ( "\u{001B}\u{001B}[A", [ Escape, Up ] )
+                ]
+                    |> List.filter (\( typed, wanted ) -> of_ typed /= ( wanted, Bytes.empty ))
+                    |> Expect.equal []
+        , test "that are none are passed over" <|
+            \_ -> Key.decode { isAll = False } (Bytes.fromList [ 0xFF, 0x41, 0x80, 0x41, 0xC3, 0x41, 0x42 ]) |> Tuple.first |> List.filter (\key -> key /= Unknown) |> List.last |> Expect.equal (Just (Letter "B"))
+        ]
+
+
+parts : Test
+parts =
+    describe "a part of one"
+        [ test "waits for the rest, wherever it is cut" <|
+            \_ ->
+                let
+                    all =
+                        Bytes.fromString "a\u{001B}[A日\u{001B}[3~\u{001B}OB😀"
+
+                    cut at =
+                        let
+                            ( first, left ) =
+                                Key.decode { isAll = False } (Bytes.slice 0 at all)
+
+                            ( second, rest ) =
+                                Key.decode { isAll = False } (Bytes.append left (Bytes.slice at (Bytes.width all) all))
+                        in
+                        ( first ++ second, rest )
+                in
+                List.range 0 (Bytes.width all) |> List.map cut |> List.filter ((/=) ( [ Letter "a", Up, Letter "日", Delete, Down, Letter "😀" ], Bytes.empty )) |> Expect.equal []
+        , test "is Escape if nothing more comes" <|
+            \_ -> Key.decode { isAll = True } (Bytes.fromString "\u{001B}") |> Expect.equal ( [ Escape ], Bytes.empty )
+        , test "of others is what it is" <|
+            \_ -> List.map (Key.decode { isAll = True } >> Tuple.first) [ Bytes.fromString "\u{001B}[", Bytes.fromList [ 0xE6, 0x97 ] ] |> Expect.equal [ [ Escape, Letter "[" ], [ Unknown, Unknown ] ]
+        , test "that never ends is given up" <|
+            \_ -> Key.decode { isAll = True } (Bytes.fromString ("\u{001B}[" ++ String.repeat 100000 "1")) |> Tuple.first |> List.length |> Expect.equal 100002
+        ]

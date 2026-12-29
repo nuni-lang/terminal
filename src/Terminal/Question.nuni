@@ -1,0 +1,392 @@
+module Terminal.Question exposing (Line, Menu, Screen, Step(..), answered, asking, confirming, choosing, choosingMany, empty, menu, onConfirm, onLine, onMenu, onMenuOfMany)
+
+{-| Questions without a terminal: what a key makes of one, and what is seen of it.
+-}
+
+import Set exposing (Set)
+import Terminal.Columns as Columns
+import Terminal.Key exposing (Key(..))
+import Terminal.Text as Text exposing (Color(..), Text)
+
+
+type Step state answer
+    = Going state
+    | Done answer
+    | Dismissed
+
+
+{-| The cursor is in the first line, which is always there.
+-}
+type alias Screen =
+    { lines : List Text, cursor : Int }
+
+
+type alias Size =
+    { columns : Int, rows : Int }
+
+
+
+-- A LINE
+
+
+{-| What is typed, before and after the cursor.
+-}
+type alias Line =
+    { before : String, after : String }
+
+
+empty : Line
+empty =
+    { before = "", after = "" }
+
+
+onLine : Key -> Line -> Step Line String
+onLine key line =
+    case key of
+        Enter ->
+            Done (line.before ++ line.after)
+
+        Escape ->
+            Dismissed
+
+        EndOfInput ->
+            if line == empty then
+                Dismissed
+
+            else
+                Going line
+
+        _ ->
+            Going (edited key line)
+
+
+edited : Key -> Line -> Line
+edited key line =
+    let
+        { before, after } =
+            line
+    in
+    case key of
+        Letter letter ->
+            { before = before ++ letter, after = after }
+
+        Backspace ->
+            { before = String.dropRight (lastOf before) before, after = after }
+
+        Delete ->
+            { before = before, after = String.dropLeft (firstOf after) after }
+
+        Left ->
+            { before = String.dropRight (lastOf before) before, after = String.right (lastOf before) before ++ after }
+
+        Right ->
+            { before = before ++ String.left (firstOf after) after, after = String.dropLeft (firstOf after) after }
+
+        Home ->
+            { before = "", after = before ++ after }
+
+        End ->
+            { before = before ++ after, after = "" }
+
+        AllBack ->
+            { before = "", after = after }
+
+        AllAfter ->
+            { before = before, after = "" }
+
+        WordBack ->
+            { before = withoutWord before, after = after }
+
+        _ ->
+            line
+
+
+{-| How many characters the last one is that one sees.
+-}
+lastOf : String -> Int
+lastOf content =
+    Columns.clusters content |> List.last |> Maybe.map (\( cluster, _ ) -> String.length cluster) |> Maybe.withDefault 0
+
+
+firstOf : String -> Int
+firstOf content =
+    Columns.clusters content |> List.head |> Maybe.map (\( cluster, _ ) -> String.length cluster) |> Maybe.withDefault 0
+
+
+withoutWord : String -> String
+withoutWord content =
+    let
+        trimmed =
+            String.trimRight content
+    in
+    case String.indexes " " trimmed |> List.last of
+        Just space ->
+            String.left (space + 1) trimmed
+
+        Nothing ->
+            ""
+
+
+asking : String -> Size -> Line -> Screen
+asking prompt { columns } line =
+    let
+        asked =
+            question columns prompt
+
+        room =
+            columns - Text.width asked - 1
+
+        before =
+            Text.text line.before |> Text.plain |> endOf room
+
+        after =
+            Text.clip (room - Columns.width before) (Text.text line.after)
+    in
+    { lines = [ asked ++ Text.text before ++ after ], cursor = Text.width asked + Columns.width before }
+
+
+{-| The question and a space, which leaves room for an answer.
+-}
+question : Int -> String -> Text
+question columns prompt =
+    Text.clip (max 0 (columns - 12)) (Text.change (\style -> { style | bold = True }) (Text.text prompt)) ++ Text.text " "
+
+
+{-| As much of the end as fits into so many columns.
+-}
+endOf : Int -> String -> String
+endOf columns content =
+    Columns.clusters content
+        |> List.foldr
+            (\( cluster, needs ) ( left, some ) ->
+                if needs <= left then
+                    ( left - needs, cluster :: some )
+
+                else
+                    ( 0, some )
+            )
+            ( columns, [] )
+        |> Tuple.second
+        |> String.concat
+
+
+{-| What stays of a question.
+-}
+answered : String -> String -> Size -> Text
+answered prompt answer { columns } =
+    Text.clip (columns - 1) (question columns prompt ++ Text.paint cyan (Text.text answer))
+
+
+cyan : Color
+cyan =
+    Color 36
+
+
+
+-- YES OR NO
+
+
+onConfirm : Key -> () -> Step () Bool
+onConfirm key _ =
+    case key of
+        Letter letter ->
+            if letter == "y" || letter == "Y" then
+                Done True
+
+            else if letter == "n" || letter == "N" then
+                Done False
+
+            else
+                Going ()
+
+        Enter ->
+            Done False
+
+        Escape ->
+            Dismissed
+
+        EndOfInput ->
+            Dismissed
+
+        _ ->
+            Going ()
+
+
+confirming : String -> Size -> () -> Screen
+confirming prompt { columns } _ =
+    let
+        line =
+            question columns prompt ++ dim (Text.text "(y/N) ")
+    in
+    { lines = [ line ], cursor = Text.width line }
+
+
+dim : Text -> Text
+dim =
+    Text.change (\style -> { style | dim = True })
+
+
+
+-- A LIST
+
+
+{-| Things are known by their place in the list, as two may have the same label. `at` is a place among those that fit what is typed.
+-}
+type alias Menu =
+    { labels : List ( Int, String ), typed : Line, fitting : List ( Int, String ), at : Int, chosen : Set Int }
+
+
+menu : List String -> Menu
+menu labels =
+    let
+        all =
+            List.indexedMap (\i label -> ( i, label )) labels
+    in
+    { labels = all, typed = empty, fitting = all, at = 0, chosen = Set.empty }
+
+
+onMenu : Key -> Menu -> Step Menu Int
+onMenu key state =
+    if key == Enter then
+        case List.get state.at state.fitting of
+            Just ( place, _ ) ->
+                Done place
+
+            Nothing ->
+                Going state
+
+    else
+        moved key state
+
+
+{-| The places come in the order of the list.
+-}
+onMenuOfMany : Key -> Menu -> Step Menu (List Int)
+onMenuOfMany key state =
+    case key of
+        Enter ->
+            Done (List.map Tuple.first state.labels |> List.filter (\place -> Set.member place state.chosen))
+
+        Letter " " ->
+            case List.get state.at state.fitting of
+                Just ( place, _ ) ->
+                    Going { state | chosen = if Set.member place state.chosen then Set.remove place state.chosen else Set.insert place state.chosen }
+
+                Nothing ->
+                    Going state
+
+        _ ->
+            moved key state
+
+
+moved : Key -> Menu -> Step Menu a
+moved key state =
+    let
+        to at =
+            Going { state | at = clamp 0 (max 0 (List.length state.fitting - 1)) at }
+    in
+    case key of
+        Up ->
+            to (state.at - 1)
+
+        Down ->
+            to (state.at + 1)
+
+        PageUp ->
+            to (state.at - page)
+
+        PageDown ->
+            to (state.at + page)
+
+        Escape ->
+            Dismissed
+
+        EndOfInput ->
+            Dismissed
+
+        _ ->
+            let
+                typed =
+                    edited key state.typed
+            in
+            if typed.before ++ typed.after == state.typed.before ++ state.typed.after then
+                Going { state | typed = typed }
+
+            else
+                Going { state | typed = typed, fitting = fittingTo typed state.labels, at = 0 }
+
+
+page : Int
+page =
+    10
+
+
+{-| Those with each word of what is typed, in small or large letters.
+-}
+fittingTo : Line -> List ( Int, String ) -> List ( Int, String )
+fittingTo { before, after } labels =
+    let
+        words =
+            String.words (String.toLower (before ++ after)) |> List.filter (\word -> word /= "")
+    in
+    List.filter
+        (\( _, label ) ->
+            let
+                small =
+                    String.toLower label
+            in
+            List.all (\word -> String.contains word small) words
+        )
+        labels
+
+
+choosing : String -> Size -> Menu -> Screen
+choosing =
+    listing (\_ _ -> "")
+
+
+choosingMany : String -> Size -> Menu -> Screen
+choosingMany =
+    listing (\chosen place -> if Set.member place chosen then "[x] " else "[ ] ")
+
+
+listing : (Set Int -> Int -> String) -> String -> Size -> Menu -> Screen
+listing mark prompt size state =
+    let
+        top =
+            asking prompt size state.typed
+
+        -- One is for the question, one for how many there are, and one to spare.
+        rows =
+            clamp 1 page (size.rows - 3)
+
+        first =
+            state.at // rows * rows
+
+        count =
+            List.length state.fitting
+
+        item i ( place, label ) =
+            let
+                content =
+                    Text.text (mark state.chosen place ++ label)
+            in
+            Text.clip (size.columns - 1)
+                (if first + i == state.at then
+                    Text.paint cyan (Text.text "> " ++ content)
+
+                 else
+                    Text.text "  " ++ content
+                )
+
+        more =
+            if count == 0 then
+                [ dim (Text.text "  nothing fits") ]
+
+            else if count > rows then
+                [ dim (Text.text ("  " ++ String.fromInt (state.at + 1) ++ " of " ++ String.fromInt count)) ]
+
+            else
+                []
+    in
+    { top | lines = top.lines ++ (List.drop first state.fitting |> List.take rows |> List.indexedMap item) ++ List.map (Text.clip (size.columns - 1)) more }

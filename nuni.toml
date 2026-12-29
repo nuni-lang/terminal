@@ -1,0 +1,4 @@
+[project]
+name = "nuni/terminal"
+nuni = "0.1.0-alpha.5"
+exposed = ["Terminal"]

@@ -1,0 +1,199 @@
+module Terminal.Text exposing (Color(..), Text, change, clip, paint, plain, render, text, unstyled, width)
+
+{-| A line with colors, as a value. How it is written is `render`.
+-}
+
+import Terminal.Columns as Columns
+
+
+{-| Neighbours never look the same and none is empty, so two that look the same are equal.
+-}
+type Text
+    = Text (List Run)
+    deriving (Eq)
+
+
+type alias Run =
+    { content : String, style : Style }
+
+
+type alias Style =
+    { color : Maybe Color, bold : Bool, dim : Bool, italic : Bool, underline : Bool }
+
+
+{-| The number that makes it.
+-}
+type Color
+    = Color Int
+    deriving (Eq)
+
+
+instance Append Text where
+    append (Text a) (Text b) =
+        Text (List.foldl added a b)
+
+
+added : Run -> List Run -> List Run
+added run runs =
+    case List.last runs of
+        Just before ->
+            if before.style == run.style then
+                List.push { before | content = before.content ++ run.content } (List.dropLast 1 runs)
+
+            else
+                List.push run runs
+
+        Nothing ->
+            [ run ]
+
+
+unstyled : Style
+unstyled =
+    { color = Nothing, bold = False, dim = False, italic = False, underline = False }
+
+
+text : String -> Text
+text content =
+    if content == "" then
+        Text []
+
+    else
+        Text [ { content = harmless content, style = unstyled } ]
+
+
+change : (Style -> Style) -> Text -> Text
+change how (Text runs) =
+    Text (List.foldl (\run -> added { run | style = how run.style }) [] runs)
+
+
+{-| What has a color keeps it, so the innermost one counts.
+-}
+paint : Color -> Text -> Text
+paint color =
+    change (\style -> { style | color = Just (Maybe.withDefault color style.color) })
+
+
+plain : Text -> String
+plain (Text runs) =
+    List.map .content runs |> String.concat
+
+
+width : Text -> Int
+width line =
+    Columns.width (plain line)
+
+
+{-| As much of it as fits into so many columns.
+-}
+clip : Int -> Text -> Text
+clip columns line =
+    let
+        (Text runs) =
+            line
+
+        fitting =
+            Columns.clusters (plain line)
+                |> List.foldl
+                    (\( cluster, needs ) ( used, characters ) ->
+                        if used + needs <= columns then
+                            ( used + needs, characters + String.length cluster )
+
+                        else
+                            -- Nothing after it, however small.
+                            ( columns + 1, characters )
+                    )
+                    ( 0, 0 )
+                |> Tuple.second
+
+        cut run ( left, some ) =
+            ( left - String.length run.content
+            , if left <= 0 then
+                some
+
+              else
+                List.push { run | content = String.left left run.content } some
+            )
+    in
+    if width line <= columns then
+        line
+
+    else
+        Text (List.foldl cut ( fitting, [] ) runs |> Tuple.second)
+
+
+{-| For a terminal, with colors or with the rest only.
+-}
+render : { colors : Bool } -> Text -> String
+render { colors } (Text runs) =
+    List.map
+        (\run ->
+            case codes colors run.style of
+                [] ->
+                    run.content
+
+                some ->
+                    "\u{001B}[" ++ String.join ";" (List.map String.fromInt some) ++ "m" ++ run.content ++ "\u{001B}[0m"
+        )
+        runs
+        |> String.concat
+
+
+codes : Bool -> Style -> List Int
+codes colors style =
+    List.concat
+        [ if style.bold then [ 1 ] else []
+        , if style.dim then [ 2 ] else []
+        , if style.italic then [ 3 ] else []
+        , if style.underline then [ 4 ] else []
+        , case style.color of
+            Just (Color code) ->
+                if colors then [ code ] else []
+
+            Nothing ->
+                []
+        ]
+
+
+{-| Shows what a terminal would obey, and what would turn the direction of a text, as `\n` or `\u{202e}`.
+-}
+harmless : String -> String
+harmless content =
+    if String.any isCommand content then
+        String.foldl (\c done -> done ++ (if isCommand c then shown c else String.fromChar c)) "" content
+
+    else
+        content
+
+
+isCommand : Char -> Bool
+isCommand c =
+    c < ' ' || c >= '\u{007F}' && (c <= '\u{009F}' || c >= '\u{2028}' && c <= '\u{202E}' || c >= '\u{2066}' && c <= '\u{2069}')
+
+
+shown : Char -> String
+shown c =
+    case c of
+        '\n' ->
+            "\\n"
+
+        '\u{000D}' ->
+            "\\r"
+
+        '\t' ->
+            "\\t"
+
+        _ ->
+            "\\u{" ++ hex (Char.toCode c) ++ "}"
+
+
+hex : Int -> String
+hex code =
+    let
+        digit =
+            String.slice (modBy 16 code) (modBy 16 code + 1) "0123456789abcdef"
+    in
+    if code < 16 then
+        digit
+
+    else
+        hex (code // 16) ++ digit

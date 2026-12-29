@@ -1,0 +1,91 @@
+module TextTest exposing (columns, looks, texts)
+
+import Expect
+import Terminal exposing (Text)
+import Terminal.Columns as Columns
+import Terminal.Text as Text
+import Test exposing (Test, describe, test)
+
+
+is : Eq a => String -> a -> a -> Test
+is name found wanted =
+    test name <| \_ -> Expect.equal wanted found
+
+
+red : Text -> Text
+red =
+    Terminal.color Terminal.red
+
+
+t : String -> Text
+t =
+    Terminal.text
+
+
+shown : Text -> String
+shown line =
+    Text.render { colors = True } line |> String.replace "\u{001B}" "^"
+
+
+looks : Test
+looks =
+    describe "colors"
+        [ is "are around their text only" (shown (red (t "a") ++ t "b")) "^[31ma^[0mb"
+        , is "go with the rest" (shown (t "a" |> red |> Terminal.bold |> Terminal.underline)) "^[1;4;31ma^[0m"
+        , is "are left out alone" (Text.render { colors = False } (t "a" |> red |> Terminal.bold) |> String.replace "\u{001B}" "^") "^[1ma^[0m"
+        , is "are kept inside of another" (shown (Terminal.color Terminal.blue (red (t "a") ++ t "b"))) "^[31ma^[0m^[34mb^[0m"
+        , is "of nothing are nothing" (shown (red (t ""))) ""
+        , is "are all there" (List.map (\one -> shown (Terminal.color one (t "x"))) [ Terminal.red, Terminal.green, Terminal.yellow, Terminal.blue, Terminal.magenta, Terminal.cyan, Terminal.gray ]) (List.map (\code -> "^[" ++ code ++ "mx^[0m") [ "31", "32", "33", "34", "35", "36", "90" ])
+        , is "and styles are all there" (List.map (\style -> shown (style (t "x"))) [ Terminal.bold, Terminal.dim, Terminal.italic, Terminal.underline ]) (List.map (\code -> "^[" ++ code ++ "mx^[0m") [ "1", "2", "3", "4" ])
+        ]
+
+
+texts : Test
+texts =
+    describe "a text"
+        [ is "is the same however it was put together" (t "a" ++ t "b" ++ t "") (t "ab")
+        , is "also with colors" (red (t "a") ++ red (t "b")) (red (t "ab"))
+        , is "is another one with another color" (red (t "a") == t "a") False
+        , is "is plain without them" (Terminal.plain (red (t "a") ++ t "b")) "ab"
+        , is "shows what a terminal would obey" (Terminal.plain (t "a\nb\t\u{000D}\u{001B}[2J\u{009B}\u{007F}\u{202E}\u{2066}\u{0000}")) "a\\nb\\t\\r\\u{1b}[2J\\u{9b}\\u{7f}\\u{202e}\\u{2066}\\u{0}"
+        , is "keeps all other languages" (Terminal.plain (t "año 日本 שלום 👩‍👩‍👧")) "año 日本 שלום 👩‍👩‍👧"
+        , is "is cut" (Text.clip 3 (red (t "ab") ++ t "cd") |> shown) "^[31mab^[0mc"
+        , is "is not cut if it fits" (Text.clip 4 (t "abcd")) (t "abcd")
+        , is "is never cut within a character" (List.map (\n -> Terminal.plain (Text.clip n (t "日e\u{0301}x"))) [ 0, 1, 2, 3, 4 ]) [ "", "", "日", "日e\u{0301}", "日e\u{0301}x" ]
+        , is "has nothing after what did not fit" (Terminal.plain (Text.clip 2 (t "a日b"))) "a"
+        , is "is a bar" (List.map (Terminal.bar 4 >> Terminal.plain) [ -1, 0, 0.5, 1, 7, 0 / 0 ]) [ "░░░░", "░░░░", "██░░", "████", "████", "░░░░" ]
+        ]
+
+
+columns : Test
+columns =
+    describe "columns"
+        [ is "of many texts" (List.map (\( one, _ ) -> ( one, Columns.width one )) widths) widths
+        , is "of colors are none" (Terminal.width (red (t "abc"))) 3
+        , is "count over a joint" (Terminal.width (t "e" ++ red (t "\u{0301}"))) 1
+        , is "belong to what one sees" (Columns.clusters "ae\u{0301}日🇪🇸🇵🇪👍🏽") [ ( "a", 1 ), ( "e\u{0301}", 1 ), ( "日", 2 ), ( "🇪🇸", 2 ), ( "🇵🇪", 2 ), ( "👍🏽", 2 ) ]
+        ]
+
+
+widths : List ( String, Int )
+widths =
+    [ ( "", 0 )
+    , ( "abc", 3 )
+    , ( "año", 3 )
+    , ( "日本", 4 )
+    , ( "ｆ", 2 )
+    , ( "한국", 4 )
+    , ( "\u{1112}\u{1161}\u{11AB}", 2 )
+    , ( "e\u{0301}", 1 )
+    , ( "\u{0301}", 0 )
+    , ( "a\u{200B}b", 2 )
+    , ( "😀", 2 )
+    , ( "\u{2319}\u{231A}\u{231B}\u{231C}", 6 )
+    , ( "👩‍👩‍👧", 2 )
+    , ( "❤", 1 )
+    , ( "❤️", 2 )
+    , ( "👍🏽", 2 )
+    , ( "🇪🇸", 2 )
+    , ( "ไม่", 2 )
+    , ( "█░", 2 )
+    ]

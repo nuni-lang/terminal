@@ -1,0 +1,215 @@
+module Terminal.Key exposing (Key(..), decode)
+
+{-| The keys in what a terminal sends.
+-}
+
+import Bytes exposing (Bytes)
+
+
+type Key
+    = Letter String
+    | Enter
+    | Escape
+    | Backspace
+    | Delete
+    | Up
+    | Down
+    | Left
+    | Right
+    | Home
+    | End
+    | PageUp
+    | PageDown
+    | WordBack
+    | AllBack
+    | AllAfter
+    | EndOfInput
+    | Unknown
+    deriving (Eq)
+
+
+{-| The keys in some bytes, and what is left, which is the beginning of one. If nothing more has come for a moment (`isAll`) that is all of it: Escape
+begins the arrows and many others, so only time tells whether it was pressed alone.
+-}
+decode : { isAll : Bool } -> Bytes -> ( List Key, Bytes )
+decode { isAll } bytes =
+    from isAll bytes 0 []
+
+
+from : Bool -> Bytes -> Int -> List Key -> ( List Key, Bytes )
+from isAll bytes at done =
+    let
+        go width key =
+            from isAll bytes (at + width) (List.push key done)
+
+        unfinished () =
+            if isAll then
+                go 1 (if Bytes.get at bytes == Just 0x1B then Escape else Unknown)
+
+            else
+                ( done, Bytes.slice at (Bytes.width bytes) bytes )
+    in
+    case Bytes.get at bytes of
+        Nothing ->
+            ( done, Bytes.empty )
+
+        Just 0x1B ->
+            case Bytes.get (at + 1) bytes of
+                Nothing ->
+                    unfinished ()
+
+                Just 0x5B ->
+                    case final bytes (at + 2) of
+                        Just end ->
+                            go (end + 1 - at) (sequence (Bytes.slice (at + 2) (end + 1) bytes))
+
+                        Nothing ->
+                            unfinished ()
+
+                Just 0x4F ->
+                    if Bytes.width bytes > at + 2 then
+                        go 3 (sequence (Bytes.slice (at + 2) (at + 3) bytes))
+
+                    else
+                        unfinished ()
+
+                -- Escape, and then something else.
+                Just 0x1B ->
+                    go 1 Escape
+
+                -- With Alt.
+                Just other ->
+                    go 2 (if other == 0x7F then WordBack else Unknown)
+
+        Just byte ->
+            if byte < 0x20 || byte == 0x7F then
+                go 1 (control byte)
+
+            else
+                let
+                    width =
+                        if byte < 0x80 then
+                            1
+
+                        else if byte < 0xE0 then
+                            2
+
+                        else if byte < 0xF0 then
+                            3
+
+                        else
+                            4
+                in
+                if at + width > Bytes.width bytes then
+                    unfinished ()
+
+                else
+                    case Bytes.toString (Bytes.slice at (at + width) bytes) of
+                        Just letter ->
+                            go width (Letter letter)
+
+                        Nothing ->
+                            go 1 Unknown
+
+
+{-| Where the sequence that goes on here ends. One of more than 32 bytes is none.
+-}
+final : Bytes -> Int -> Maybe Int
+final bytes at =
+    List.range at (min (at + 32) (Bytes.width bytes - 1))
+        |> List.find (\i -> Maybe.withDefault 0 (Bytes.get i bytes) >= 0x40)
+
+
+control : Int -> Key
+control byte =
+    case byte of
+        0x0D ->
+            Enter
+
+        0x0A ->
+            Enter
+
+        0x7F ->
+            Backspace
+
+        0x08 ->
+            Backspace
+
+        0x01 ->
+            Home
+
+        0x02 ->
+            Left
+
+        0x04 ->
+            EndOfInput
+
+        0x05 ->
+            End
+
+        0x06 ->
+            Right
+
+        0x0B ->
+            AllAfter
+
+        0x0E ->
+            Down
+
+        0x10 ->
+            Up
+
+        0x15 ->
+            AllBack
+
+        0x17 ->
+            WordBack
+
+        _ ->
+            Unknown
+
+
+sequence : Bytes -> Key
+sequence bytes =
+    case Bytes.toString bytes |> Maybe.withDefault "" of
+        "A" ->
+            Up
+
+        "B" ->
+            Down
+
+        "C" ->
+            Right
+
+        "D" ->
+            Left
+
+        "H" ->
+            Home
+
+        "F" ->
+            End
+
+        "1~" ->
+            Home
+
+        "7~" ->
+            Home
+
+        "4~" ->
+            End
+
+        "8~" ->
+            End
+
+        "3~" ->
+            Delete
+
+        "5~" ->
+            PageUp
+
+        "6~" ->
+            PageDown
+
+        _ ->
+            Unknown

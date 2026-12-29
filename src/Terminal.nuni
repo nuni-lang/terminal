@@ -1,0 +1,499 @@
+module Terminal exposing
+    ( Text, text, plain, width
+    , bold, dim, italic, underline
+    , Color, color, red, green, yellow, blue, magenta, cyan, gray
+    , print, printError, withStatus, bar
+    , ask, confirm, choose, chooseMany, Error(..), errorToString
+    )
+
+{-| For programs that a person uses in a terminal: colors, a line that says how far it is, and questions.
+
+    import Task exposing (Task)
+    import Terminal exposing (Text)
+
+    main : Task String ()
+    main =
+        do
+            name <- Terminal.ask "Your name?" |> Task.mapError Terminal.errorToString
+            Terminal.print (greeting name)
+
+    greeting : String -> Text
+    greeting name =
+        Terminal.text "Hello, " ++ (Terminal.text name |> Terminal.color Terminal.green |> Terminal.bold)
+
+
+# Text
+
+@docs Text, text, plain, width
+
+
+# How it looks
+
+@docs bold, dim, italic, underline
+@docs Color, color, red, green, yellow, blue, magenta, cyan, gray
+
+
+# Showing it
+
+@docs print, printError, withStatus, bar
+
+
+# Questions
+
+They are on standard error, so that `name=$(program)` gets only the answer, and keys come from the terminal, also if standard input is something else.
+Escape and Ctrl-D dismiss one, and Ctrl-C ends the program as always.
+
+@docs ask, confirm, choose, chooseMany, Error, errorToString
+
+-}
+
+import Bytes exposing (Bytes)
+import Channel exposing (Channel)
+import Console
+import Duration
+import Env
+import Stream exposing (Stream)
+import Task exposing (Task)
+import Terminal.Key as Key exposing (Key)
+import Terminal.Question as Question exposing (Screen, Step(..))
+import Terminal.Text as Text
+
+
+
+-- TEXT
+
+
+{-| One line that knows its colors, for a person to read. It is a value like others: `++` joins two, and those that look the same are equal. Only `print` decides
+whether colors are written.
+-}
+type alias Text =
+    Text.Text
+
+
+{-| It may come from anywhere: what a terminal would obey is shown instead, as `\n` or `\u{1b}`.
+
+    Terminal.text ("no such file: " ++ name)
+
+-}
+text : String -> Text
+text =
+    Text.text
+
+
+{-| Without its colors.
+-}
+plain : Text -> String
+plain =
+    Text.plain
+
+
+{-| How many columns it takes: `日` takes two, and an accent that stands on a letter none. No two terminals agree in all of it, so this is an estimate.
+-}
+width : Text -> Int
+width =
+    Text.width
+
+
+{-| -}
+bold : Text -> Text
+bold =
+    Text.change (\style -> { style | bold = True })
+
+
+{-| Weaker than the text around it.
+-}
+dim : Text -> Text
+dim =
+    Text.change (\style -> { style | dim = True })
+
+
+{-| -}
+italic : Text -> Text
+italic =
+    Text.change (\style -> { style | italic = True })
+
+
+{-| -}
+underline : Text -> Text
+underline =
+    Text.change (\style -> { style | underline = True })
+
+
+{-| How it looks is the user's choice, so that it can be read on a light and on a dark terminal.
+-}
+type alias Color =
+    Text.Color
+
+
+{-| What has a color already keeps it.
+
+    Terminal.text "failed" |> Terminal.color Terminal.red
+
+-}
+color : Color -> Text -> Text
+color =
+    Text.paint
+
+
+{-| -}
+red : Color
+red =
+    Text.Color 31
+
+
+{-| -}
+green : Color
+green =
+    Text.Color 32
+
+
+{-| -}
+yellow : Color
+yellow =
+    Text.Color 33
+
+
+{-| -}
+blue : Color
+blue =
+    Text.Color 34
+
+
+{-| -}
+magenta : Color
+magenta =
+    Text.Color 35
+
+
+{-| -}
+cyan : Color
+cyan =
+    Text.Color 36
+
+
+{-| -}
+gray : Color
+gray =
+    Text.Color 90
+
+
+
+-- SHOWING IT
+
+
+{-| Writes a line to standard output. How it looks is left out if that is no terminal, and colors also if `NO_COLOR` is set.
+-}
+print : Text -> Task x ()
+print line =
+    Console.print (written (Console.size ()) line)
+
+
+{-| The same on standard error.
+-}
+printError : Text -> Task x ()
+printError line =
+    Console.printError (written (Console.errorSize ()) line)
+
+
+written : Maybe Size -> Text -> String
+written size line =
+    if size == Nothing || isDumb then
+        Text.plain line
+
+    else
+        Text.render { colors = hasColors } line
+
+
+hasColors : Bool
+hasColors =
+    Maybe.withDefault "" (Env.get "NO_COLOR") == ""
+
+
+{-| It knows nothing but text.
+-}
+isDumb : Bool
+isDumb =
+    List.member (Env.get "TERM") [ Nothing, Just "", Just "dumb" ]
+
+
+{-| A line below all that is printed, for as long as a task runs. The function gets another one that changes the line.
+
+    Terminal.withStatus
+        (\status ->
+            Task.forEach
+                (\( n, file ) ->
+                    do
+                        status (Terminal.bar 20 (toFloat n / toFloat count) ++ Terminal.text (" " ++ file))
+                        send file
+                )
+                files
+        )
+
+What the program prints or logs meanwhile comes above it, and it is gone at the end, also if the task fails. Without a terminal nothing is shown, and
+neither is a second one while there is one. A line that is too long is cut.
+
+-}
+withStatus : ((Text -> Task x ()) -> Task x a) -> Task x a
+withStatus use =
+    Console.withStatusLine (\change -> use (\line -> change (Text.render { colors = hasColors } line)))
+
+
+{-| A bar of so many columns that is filled from 0 to 1.
+
+    Terminal.plain (Terminal.bar 10 0.3)
+        == "███░░░░░░░"
+
+-}
+bar : Int -> Float -> Text
+bar columns part =
+    let
+        filled =
+            if isNaN part then
+                0
+
+            else
+                round (toFloat columns * clamp 0 1 part)
+    in
+    text (String.repeat filled "█") ++ dim (text (String.repeat (columns - filled) "░"))
+
+
+
+-- QUESTIONS
+
+
+{-| Why there is no answer. `NoTerminal` is what a script or a service gets, at once: such a program should also take the answer as an option. `Busy` says that another
+question is there, and `NoChoices` that there was nothing to choose from.
+-}
+type Error
+    = NoTerminal
+    | Busy
+    | Cancelled
+    | NoChoices
+    | Failed String
+
+
+{-| -}
+errorToString : Error -> String
+errorToString error =
+    case error of
+        NoTerminal ->
+            "There is something to ask, but nobody at a terminal to answer"
+
+        Busy ->
+            "There is another question already"
+
+        Cancelled ->
+            "Cancelled"
+
+        NoChoices ->
+            "There is nothing to choose from"
+
+        Failed reason ->
+            reason
+
+
+{-| Asks for a line, which may be empty. The arrows, and Ctrl-A, E, K, U and W do what they do in a shell.
+
+For a password there is `Console.readSecret`.
+
+-}
+ask : String -> Task Error String
+ask prompt =
+    questioned (Question.asking prompt) Question.onLine (Question.answered prompt) Question.empty
+
+
+{-| Asks for yes or no. Enter alone is no, so ask for what is dangerous.
+
+    Terminal.confirm "Remove all of it?"
+
+-}
+confirm : String -> Task Error Bool
+confirm prompt =
+    questioned (Question.confirming prompt) Question.onConfirm (\isYes -> Question.answered prompt (if isYes then "yes" else "no")) ()
+
+
+{-| Has one thing chosen from a list. The function says what to show of each.
+
+    servers |> Terminal.choose "Where to?" .name
+
+The arrows go up and down, and what is typed leaves only those that have all of its words.
+
+-}
+choose : String -> (a -> String) -> List a -> Task Error a
+choose prompt label things =
+    Task.defer
+        (\_ ->
+            let
+                labels =
+                    List.map label things
+
+                labelOf place =
+                    List.get place labels |> Maybe.withDefault ""
+            in
+            if List.isEmpty things then
+                Task.fail NoChoices
+
+            else
+                questioned (Question.choosing prompt) Question.onMenu (labelOf >> Question.answered prompt) (Question.menu labels)
+                    |> Task.andThen (\place -> List.get place things |> Result.fromMaybe NoChoices |> Task.fromResult)
+        )
+
+
+{-| Has any number of them chosen, also none, with the space bar. They come in the order of the list.
+-}
+chooseMany : String -> (a -> String) -> List a -> Task Error (List a)
+chooseMany prompt label things =
+    Task.defer
+        (\_ ->
+            let
+                labels =
+                    List.map label things
+
+                labelsOf places =
+                    List.filterMap (\place -> List.get place labels) places |> String.join ", "
+            in
+            if List.isEmpty things then
+                Task.succeed []
+
+            else
+                questioned (Question.choosingMany prompt) Question.onMenuOfMany (labelsOf >> Question.answered prompt) (Question.menu labels)
+                    |> Task.map (List.filterMap (\place -> List.get place things))
+        )
+
+
+type alias Size =
+    { columns : Int, rows : Int }
+
+
+{-| Shows a question and has each key change it, until there is an answer, of which one line stays.
+-}
+questioned : (Size -> state -> Screen) -> (Key -> state -> Step state answer) -> (answer -> Size -> Text) -> state -> Task Error answer
+questioned view update summary start =
+    let
+        size () =
+            Console.errorSize () |> Maybe.withDefault { columns = 80, rows = 24 }
+
+        draw state =
+            view (size ()) state |> drawn |> put
+
+        goOn : Channel Bytes -> Bytes -> state -> Task Error answer
+        goOn pieces left state =
+            do
+                draw state
+                piece <- next pieces left
+                let
+                    ( keys, rest ) =
+                        case piece of
+                            Just more ->
+                                Key.decode { isAll = False } (Bytes.append left more)
+
+                            Nothing ->
+                                Key.decode { isAll = True } left
+                case List.foldl after (Going state) keys of
+                    Going new ->
+                        goOn pieces rest new
+
+                    Done answer ->
+                        do
+                            put (clear ++ Text.render { colors = hasColors } (summary answer (size ())))
+                            Task.succeed answer
+
+                    Dismissed ->
+                        Task.fail Cancelled
+
+        after key step =
+            case step of
+                Going state ->
+                    update key state
+
+                _ ->
+                    step
+    in
+    if Console.errorSize () == Nothing || isDumb then
+        Task.fail NoTerminal
+
+    else
+        Console.withKeys fromConsole
+            (\keys ->
+                Task.bracket (Task.succeed ())
+                    -- The cursor is in the first line of the question, so what is below goes, however this ends.
+                    (\_ -> put "\u{001B}[J\n")
+                    (\_ ->
+                        do
+                            pieces <- Channel.new 16
+                            Task.race (goOn pieces Bytes.empty start) [ passed keys pieces ]
+                    )
+            )
+
+
+{-| Hands on what is typed, so that one can wait for it only for a time. It ends only with a failure.
+-}
+passed : Stream Error Bytes -> Channel Bytes -> Task Error a
+passed keys pieces =
+    do
+        Stream.forEach (\piece -> Channel.send piece pieces) keys
+        Task.fail (Failed "The terminal has no more keys")
+
+
+{-| If a key has begun, the rest of it comes at once or never.
+-}
+next : Channel Bytes -> Bytes -> Task x (Maybe Bytes)
+next pieces left =
+    if left == Bytes.empty then
+        Channel.receive pieces |> Task.map Just
+
+    else
+        Task.timeout (Duration.milliseconds 50) (Channel.receive pieces)
+
+
+fromConsole : Console.Error -> Error
+fromConsole error =
+    case error of
+        Console.NoTerminal ->
+            NoTerminal
+
+        Console.Busy ->
+            Busy
+
+        Console.Failed reason ->
+            Failed reason
+
+
+{-| Writes over what was there, and goes back to the first line. No line goes on in the next one, as the terminal is told so.
+-}
+drawn : Screen -> String
+drawn { lines, cursor } =
+    let
+        below =
+            List.length lines - 1
+
+        up =
+            if below > 0 then
+                "\u{001B}[" ++ String.fromInt below ++ "A"
+
+            else
+                ""
+
+        right =
+            if cursor > 0 then
+                "\u{001B}[" ++ String.fromInt cursor ++ "C"
+
+            else
+                ""
+    in
+    clear
+        ++ "\u{001B}[?7l"
+        ++ String.join "\n" (List.map (Text.render { colors = hasColors }) lines)
+        ++ "\u{001B}[?7h\u{000D}"
+        ++ up
+        ++ right
+
+
+clear : String
+clear =
+    "\u{000D}\u{001B}[J"
+
+
+put : String -> Task x ()
+put content =
+    Stream.fromList [ Bytes.fromString content ] |> Stream.into Console.stderr
